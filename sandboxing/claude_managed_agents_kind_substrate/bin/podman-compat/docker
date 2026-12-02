@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# docker(1) wrapper for podman-based "docker" shims, installed at the front of
+# PATH by setup.sh when `docker` is really podman.
+#
+# Substrate's ate-setup builds its Dockerfile-based images (envoy-dataplane)
+# with `docker buildx build --push --metadata-file <file>`. The podman docker
+# shim maps that to `podman build`, which has neither --push nor
+# --metadata-file. This wrapper translates exactly that one invocation into
+# podman-compatible steps:
+#
+#   podman build  --platform P -t TAG CONTEXT
+#   podman push   --digestfile F TAG
+#   write <file> with buildx's metadata format
+#     {"containerimage.digest":"sha256:..."}
+#
+# Everything else is passed through to the real docker (the podman shim)
+# untouched.
+
+set -euo pipefail
+
+# Locate the real docker: explicit REAL_DOCKER wins; otherwise the first
+# `docker` on PATH that is not this script.
+self="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REAL_DOCKER="${REAL_DOCKER:-}"
+if [ -z "${REAL_DOCKER}" ]; then
+  IFS=: read -ra _dirs <<< "${PATH}"
+  for d in "${_dirs[@]}"; do
+    [ -x "${d}/docker" ] || continue
+    [ "$(cd "${d}" 2>/dev/null && pwd)" = "${self}" ] && continue
+    REAL_DOCKER="${d}/docker"
+    break
+  done
+fi
+[ -n "${REAL_DOCKER}" ] && [ -x "${REAL_DOCKER}" ] || {
+  echo "docker-buildx wrapper: cannot locate the real docker" >&2
+  exit 127
+}
+
+if [ "${1:-}" != "buildx" ] || [ "${2:-}" != "build" ]; then
+  exec "${REAL_DOCKER}" "$@"
+fi
+shift 2
+
+# Parse: [--platform=P] --push --metadata-file FILE [extra build flags] -t TAG CONTEXT
+platform=()
+metadata=""
+tag=""
+positional=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --platform=*)     platform+=("$1") ;;
+    --metadata-file)  metadata="$2"; shift ;;
+    --push)           ;; # implemented below
+    -t|--tag)         tag="$2"; shift ;;
+    -*)               ;; # unknown flags (DOCKER_BUILD_FLAGS) are dropped
+    *)                positional+=("$1") ;;
+  esac
+  shift
+done
+# The context path is always the last positional argument.
+context="${positional[${#positional[@]}-1]}"
+
+[ -n "${metadata}" ] || { echo "docker-buildx wrapper: no --metadata-file" >&2; exit 2; }
+[ -n "${tag}" ]      || { echo "docker-buildx wrapper: no -t tag" >&2; exit 2; }
+[ -n "${context}" ]  || { echo "docker-buildx wrapper: no context path" >&2; exit 2; }
+
+"${REAL_DOCKER}" build "${platform[@]}" -t "${tag}" "${context}"
+
+# Push and take the digest from the push itself (what the registry stored).
+# podman's image-inspect RepoDigests can disagree with the registry's
+# Docker-Content-Digest (local vs pushed manifest), and the kubelet pulls by
+# the registry's digest, so only the push's digest is safe to report.
+digestfile="$(mktemp)"
+if ! podman push --digestfile "${digestfile}" "${tag}"; then
+  # Local (plain-HTTP) registries: podman treats localhost as insecure, but
+  # fall back to an explicit insecure push for setups where it does not.
+  podman push --tls-verify=false --digestfile "${digestfile}" "${tag}"
+fi
+digest="$(cat "${digestfile}")"
+rm -f "${digestfile}"
+[ -n "${digest}" ] || { echo "docker-buildx wrapper: push wrote no digest for ${tag}" >&2; exit 1; }
+
+printf '{"containerimage.digest":"%s"}\n' "${digest}" > "${metadata}"
