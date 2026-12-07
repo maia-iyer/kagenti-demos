@@ -23,6 +23,15 @@
 
 set -euo pipefail
 
+# No arguments: everything is configured through env.sh / environment
+# variables. Refuse anything else so a stray flag (e.g. --help) cannot run
+# this script by accident — it deletes and rebuilds the kind cluster.
+if [ "$#" -gt 0 ]; then
+  echo "ERROR: setup.sh takes no arguments (got: $*)." >&2
+  echo "       Configure it via env.sh or environment variables; see README.md." >&2
+  exit 2
+fi
+
 DEMO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=/dev/null
 [ -f "${DEMO_DIR}/env.sh" ] && source "${DEMO_DIR}/env.sh"
@@ -66,6 +75,14 @@ fi
 # ---------------------------------------------------------------------------
 log "Preflight..."
 command -v docker >/dev/null 2>&1 || die "docker not found (podman alone is not enough for the kind cluster)."
+# `docker` may be the podman shim with its machine stopped (e.g. after a
+# reboot): every docker call then fails. Start the machine before giving up.
+if ! docker info >/dev/null 2>&1 && command -v podman >/dev/null 2>&1 \
+   && [ -n "$(podman machine list --format '{{.Name}}' 2>/dev/null)" ] \
+   && ! podman machine list --format '{{.LastUp}}' 2>/dev/null | grep -q "Currently running"; then
+  log "podman machine is stopped; starting it (this is normal after a reboot)..."
+  podman machine start
+fi
 docker info >/dev/null 2>&1 || die "docker daemon is not running."
 command -v go >/dev/null 2>&1 || die "go not found."
 command -v kubectl >/dev/null 2>&1 || die "kubectl not found."
@@ -147,40 +164,123 @@ fi
 # instead — clients fall back from ::1 to 127.0.0.1 — and the upstream script
 # detects a running registry with the port mapped and skips its own docker run.
 reg_port="${KIND_REGISTRY_PORT:-5001}"
-if [ "$(docker inspect -f '{{.State.Running}}' kind-registry 2>/dev/null || true)" != "true" ] \
-   || ! docker port kind-registry 2>/dev/null | grep -q ":${reg_port}"; then
+registry_running() {
+  [ "$(docker inspect -f '{{.State.Running}}' kind-registry 2>/dev/null || true)" = "true" ]
+}
+if registry_running && docker port kind-registry 2>/dev/null | grep -q ":${reg_port}"; then
+  echo "    Local registry already running on 127.0.0.1:${reg_port}."
+elif docker inspect kind-registry >/dev/null 2>&1; then
+  # The registry's images live in its container layer, so a stopped registry
+  # must be STARTED, never recreated (rm would throw the images away).
+  log "Starting the stopped local registry (normal after a reboot)..."
+  docker start kind-registry
+  # A container that exists but publishes the wrong port still has to go.
+  if ! docker port kind-registry 2>/dev/null | grep -q ":${reg_port}"; then
+    log "Registry does not publish port ${reg_port}; recreating..."
+    docker rm -f kind-registry
+    docker run -d --restart=always --label created-by=agent-substrate \
+      -p "127.0.0.1:${reg_port}:5000" --network bridge --name kind-registry registry:3
+  fi
+else
   log "Starting the local registry on 127.0.0.1:${reg_port}..."
-  docker rm -f kind-registry >/dev/null 2>&1 || true
   docker run -d --restart=always --label created-by=agent-substrate \
     -p "127.0.0.1:${reg_port}:5000" --network bridge --name kind-registry registry:3
-else
-  echo "    Local registry already running on 127.0.0.1:${reg_port}."
 fi
 
 # ---------------------------------------------------------------------------
 # Kind cluster + local registry
 # ---------------------------------------------------------------------------
+# Containers can live in either of two podman views: the rootless machine
+# API socket (what DOCKER_HOST points at when docker is the podman shim) or
+# podman's default/rootful connection (what kind's podman provider uses
+# when DOCKER_HOST is unset). Query BOTH views wherever existing containers
+# are looked for, so a cluster created under either view is recognized and
+# kept instead of being deleted and rebuilt.
 cluster_exists() {
-  (cd "${WORKTREE_DIR}" && ./hack/kind.sh get clusters 2>/dev/null | grep -qx "${KIND_CLUSTER_NAME}")
+  { (cd "${WORKTREE_DIR}" && ./hack/kind.sh get clusters 2>/dev/null || true)
+    (cd "${WORKTREE_DIR}" && env -u DOCKER_HOST ./hack/kind.sh get clusters 2>/dev/null || true)
+  } | grep -qx "${KIND_CLUSTER_NAME}"
+}
+
+# Create the cluster. create-kind-cluster.sh DELETES any existing cluster of
+# the same name first, so it doubles as the cleanup for a half-created
+# cluster left by a failed attempt. (cd: it is path-based, but keep a uniform
+# cwd anyway.)
+#
+# The cluster is created without the host's HTTP proxy env: kind propagates
+# it into the node containers, where a host-loopback proxy is unreachable
+# and breaks every kubelet image pull (nodes egress directly). Set
+# KEEP_PROXY_FOR_KIND=1 if your nodes really must go through a proxy.
+#
+# KIND_EXPERIMENTAL_PRESERVE_NODES keeps the failed node container around
+# instead of letting kind delete it — otherwise the etcd/apiserver logs that
+# explain a failure are destroyed. The leftover node is removed by the retry
+# (or by any later run, since creation deletes the cluster first).
+create_cluster() {
+  if [ "${KEEP_PROXY_FOR_KIND:-0}" = "1" ]; then
+    (cd "${WORKTREE_DIR}" && KIND_EXPERIMENTAL_PRESERVE_NODES=true ./hack/create-kind-cluster.sh)
+  else
+    (cd "${WORKTREE_DIR}" && env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy \
+      KIND_EXPERIMENTAL_PRESERVE_NODES=true ./hack/create-kind-cluster.sh)
+  fi
 }
 
 if [ "${RECREATE_CLUSTER}" = "1" ] || ! cluster_exists; then
   log "Creating kind cluster '${KIND_CLUSTER_NAME}' (registry already up)..."
-  # This DELETES any existing cluster of the same name first.
-  # (cd: create-kind-cluster.sh is path-based, but keep a uniform cwd anyway.)
-  #
-  # The cluster is created without the host's HTTP proxy env: kind propagates
-  # it into the node containers, where a host-loopback proxy is unreachable
-  # and breaks every kubelet image pull (nodes egress directly). Set
-  # KEEP_PROXY_FOR_KIND=1 if your nodes really must go through a proxy.
-  if [ "${KEEP_PROXY_FOR_KIND:-0}" = "1" ]; then
-    (cd "${WORKTREE_DIR}" && ./hack/create-kind-cluster.sh)
-  else
-    (cd "${WORKTREE_DIR}" && env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy \
-      ./hack/create-kind-cluster.sh)
-  fi
+  # kubeadm's bootstrap client has a hard-coded 10s timeout for its first
+  # write to the API server (no kind/kubeadm knob raises it). On a cold
+  # podman VM — the first cluster creation after a machine restart/reboot,
+  # with an empty page cache — etcd's first fsyncs can exceed it and abort
+  # creation mid-flight ("unable to create ClusterRoleBinding ... context
+  # deadline exceeded"). The retry runs on a warm cache, which is exactly why
+  # a manual re-run always seems to fix it — so retry once automatically.
+  attempt=0
+  until create_cluster; do
+    attempt=$((attempt + 1))
+    if [ "${attempt}" -ge 2 ]; then
+      die "kind cluster creation failed twice. The failed node container was kept for inspection: docker exec ${KIND_CLUSTER_NAME}-control-plane crictl ps, then crictl logs <id> on the etcd / kube-apiserver pods."
+    fi
+    warn "kind cluster creation failed (attempt 1 of 2); retrying on a warm cache..."
+  done
 else
   log "Kind cluster '${KIND_CLUSTER_NAME}' already exists — keeping it (RECREATE_CLUSTER=1 to rebuild)."
+fi
+
+# Podman does not honor --restart across podman-machine restarts, so after a
+# reboot (or any machine stop/start) the kind node and registry containers sit
+# stopped even though everything on their disks survived. Start them again.
+restart_if_stopped() {
+  if [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null || true)" != "true" ] \
+     && docker inspect "$1" >/dev/null 2>&1; then
+    log "Starting stopped container ${1} (normal after a reboot)..."
+    docker start "$1"
+    return 0
+  fi
+  # Same check in the other podman view (see cluster_exists above).
+  if [ "$(env -u DOCKER_HOST docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null || true)" != "true" ] \
+     && env -u DOCKER_HOST docker inspect "$1" >/dev/null 2>&1; then
+    log "Starting stopped container ${1} (normal after a reboot)..."
+    env -u DOCKER_HOST docker start "$1"
+  fi
+}
+restart_if_stopped kind-registry
+kind_node_names() {
+  docker ps -a --filter label=io.x-k8s.kind.cluster="${KIND_CLUSTER_NAME}" --format '{{.Names}}' 2>/dev/null || true
+  env -u DOCKER_HOST docker ps -a --filter label=io.x-k8s.kind.cluster="${KIND_CLUSTER_NAME}" --format '{{.Names}}' 2>/dev/null || true
+}
+for c in $(kind_node_names | sort -u); do
+  restart_if_stopped "${c}"
+done
+
+# The node may need a minute to bring its API server back up.
+if ! kubectl get --raw /readyz >/dev/null 2>&1; then
+  log "Waiting for the Kubernetes API to come back..."
+  ok=0
+  for _ in $(seq 1 60); do
+    if kubectl get --raw /readyz >/dev/null 2>&1; then ok=1; break; fi
+    sleep 2
+  done
+  [ "${ok}" = "1" ] || die "the kind API server did not come back within 120s."
 fi
 
 if [ "$(kubectl config current-context)" != "${KUBECTL_CONTEXT}" ]; then
@@ -195,17 +295,30 @@ fi
 # previous run can leave half-rolled deployments (e.g. an image that failed
 # to pull) that a plain existence check would mistake for success.
 substrate_healthy() {
-  local dep status avail total
-  for dep in ate-api-server atenet-router k8s-credential-provider; do
-    status="$(kubectl -n ate-system get deploy "${dep}" \
-      -o jsonpath='{.status.availableReplicas} {.status.replicas}' 2>/dev/null || true)"
-    avail="${status% *}"; avail="${avail:-0}"
-    total="${status#* }"; total="${total:-0}"
-    [ "${avail}" = "${total}" ] && [ "${total}" != "0" ] || return 1
+  # Read the pods' own Ready conditions, not deployment status: right after a
+  # node restart the controllers have not reconciled yet and deployment status
+  # is stale (shows the pre-reboot replica counts while every pod is Unknown).
+  local dep pods ready
+  for dep in ate-api-server atenet-router atenet-egress atelet k8s-credential-provider; do
+    pods="$(kubectl -n ate-system get pods -l "app=${dep}" --no-headers 2>/dev/null | wc -l | tr -d '[:space:]')"
+    [ "${pods}" -gt 0 ] || return 1
+    ready="$(kubectl -n ate-system get pods -l "app=${dep}" \
+      -o jsonpath='{.items[*].status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)"
+    [ "$(printf '%s' "${ready}" | tr ' ' '\n' | grep -c '^True$')" = "${pods}" ] || return 1
   done
 }
 
-if [ "${REDEPLOY_SUBSTRATE}" = "1" ] || ! substrate_healthy; then
+# After a node restart the control-plane pods need a minute or two to come
+# back; wait before declaring the install unhealthy (which redeploys).
+substrate_settled() {
+  for _ in $(seq 1 60); do
+    substrate_healthy && return 0
+    sleep 5
+  done
+  return 1
+}
+
+if [ "${REDEPLOY_SUBSTRATE}" = "1" ] || ! substrate_settled; then
   log "Deploying substrate (ate-system) at ${SUBSTRATE_REV}..."
   # ATE_INSTALL_KIND=true fills in the kind profile: ko pushes to
   # localhost:5001, snapshots go to the in-cluster rustfs bucket

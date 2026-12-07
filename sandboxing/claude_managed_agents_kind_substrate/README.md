@@ -124,6 +124,36 @@ cp env.sh.example env.sh   # then edit repo paths / overrides if needed
 Expect the first run to take a while — it pulls ~600 MB of third-party images
 onto the kind node and builds the substrate control plane with ko.
 
+## After a reboot
+
+Nothing is lost on reboot — the podman VM disk keeps the kind cluster, the
+local registry, and every image already pulled or pushed — but two things do
+not come back on their own, and `./setup.sh` handles both:
+
+1. The **podman machine** is stopped after a reboot; the script starts it
+   before anything else needs `docker`.
+2. The **kind node and registry containers** stay stopped inside it (podman
+   does not honor `--restart` across machine restarts); the script starts
+   them and waits for the Kubernetes API to answer.
+
+So after a reboot, just re-run `./setup.sh`: it detects the existing cluster,
+brings it back up, waits for the substrate pods to settle, and skips
+everything that is already in place. (`kubectl ate proxy` sessions and any
+other port-forwards, of course, need to be restarted by hand.)
+
+> [!WARNING]
+> **Known issue (unresolved):** after one reboot, the recovered cluster came
+> back healthy but `kubectl ate` calls failed with
+> `Unauthenticated: invalid bearer token` — ate-api-server rejected
+> kube-apiserver-minted tokens even though the token, issuer, and JWKS all
+> verified correctly when checked by hand. In-cluster mTLS callers were
+> unaffected. Root cause not determined. If the smoke test fails with that
+> error after a reboot, recover with a fresh cluster:
+>
+> ```bash
+> RECREATE_CLUSTER=1 ./setup.sh
+> ```
+
 ## Deploy ate-ant
 
 Once you have the Anthropic environment credentials:
@@ -145,7 +175,16 @@ ActorTemplate with its snapshot prefix in rustfs.
 
 ## Run an agent
 
-From your `claude-managed-agents` checkout:
+From your `claude-managed-agents` checkout, first open a watch window for the
+actors:
+
+```bash
+osascript -e 'tell application "Terminal"
+  do script "watch -n 2 kubectl ate get actors -a ate-ant"
+end tell'
+```
+
+Then run the agent:
 
 ```bash
 go run ./examples/agent --prompt "Run 'uname -a' in bash and show the output."
