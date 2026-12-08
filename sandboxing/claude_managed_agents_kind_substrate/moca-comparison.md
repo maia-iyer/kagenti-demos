@@ -116,6 +116,45 @@ Option A is the better fit for moca's architecture and trust model.
    integration realistically requires lease mode (Level 1, allowed by
    default).
 
+## Architectural tensions (design choices that cut against CMA)
+
+No wire-level incompatibility exists — the relay contract is harness-agnostic
+and the toolset is pluggable — but four deliberate moca design choices
+structurally conflict with what the CMA default toolset assumes:
+
+1. **No persistent shell, no surviving processes (the serious one).** The
+   SDK's default bash tool is a persistent `/bin/bash` whose cwd, env and
+   background jobs survive across tool calls — agents rely on that (start a
+   server, curl it two calls later). moca's exec contract is deliberately the
+   opposite: every command is self-contained with stdin closed at EOF, and
+   even `lease` mode kills every process at the end of each Exec (guest
+   cgroup `cgroup.kill`); only `process_start`-tracked processes survive, and
+   `lease+processes` is gated pending security sign-off. A remote toolset must
+   emulate shell state, host a persistent shell as a tracked process over
+   FIFOs, or degrade the semantics. Substrate has no such conflict: the
+   actor's process tree lives for the session.
+2. **Read-only rootfs, only `/workspace` persists.** Substrate's actor is a
+   normal writable Linux box (`AllowedRoots: "/"`); moca's rootfs is
+   read-only, system packages cannot install, and `$HOME` and `/tmp` vanish
+   between commands (per-exec) or at lease end. State cached outside
+   `/workspace` is silently lost.
+3. **Human-centric tenancy.** The sandbox service assumes members with
+   laptops (repo push/pull, per-user egress credentials, per-person quotas —
+   3 sandboxes by default). A CMA environment needs one service identity
+   owning a fleet of session sandboxes; the identity and quota model must
+   stretch to fit.
+4. **Option B fights the trust model.** An in-VM env worker is a long-lived,
+   network-egressing, key-adjacent daemon — exactly what moca's security
+   architecture exists to prevent (hence the `lease+processes` gate). Option
+   B is not merely harder; it runs against stated invariants, which makes the
+   remote-toolset route (tension 1) the path that must work.
+
+Retired as non-issues: the command-duration cap (the SDK's bash tool caps at
+295 s anyway), idle handling between turns (`/workspace` persists; moca's own
+E15 measurements show lease-mode density comparable to resident), and
+keepalives, streaming, connection direction and dedup, all of which map
+cleanly.
+
 ## Bottom line
 
 CMA can integrate with SBX0, and arguably more easily than with substrate:
